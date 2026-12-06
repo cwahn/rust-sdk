@@ -4,7 +4,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use super::{super::wire::terminal, *};
 use crate::{
-    events::{ACTIVE, ERROR, EVENT, HEARTBEAT, StreamParams, TERMINATED},
+    events::{ACTIVE, ERROR, EVENT, HEARTBEAT, StreamCutoff, StreamParams, TERMINATED},
     model::{CustomNotification, GetMeta, ServerNotification, SubscriptionsListenResult},
 };
 
@@ -43,6 +43,7 @@ impl EventsServer {
         if !descriptor.wire.delivery.contains(&DeliveryMode::Push) {
             return Err(unsupported(DeliveryMode::Push));
         }
+        let cutoff = stream_cutoff(&context).cloned();
         let mut push = Push {
             server: self,
             name: params.name,
@@ -62,8 +63,28 @@ impl EventsServer {
                 .clamp(MIN_HEARTBEAT_MS, MAX_HEARTBEAT_MS),
             last_frame: Instant::now(),
         };
-        push.run().await
+        match cutoff {
+            Some(cutoff) => tokio::select! {
+                biased;
+                () = cutoff.reached() => push.complete(),
+                result = push.run() => result,
+            },
+            None => push.run().await,
+        }
     }
+}
+
+fn stream_cutoff(context: &RequestContext<RoleServer>) -> Option<&StreamCutoff> {
+    let cutoff = context.extensions.get::<StreamCutoff>();
+    #[cfg(all(feature = "transport-streamable-http-server", not(feature = "local")))]
+    let cutoff = cutoff.or_else(|| {
+        context
+            .extensions
+            .get::<http::request::Parts>()?
+            .extensions
+            .get::<StreamCutoff>()
+    });
+    cutoff
 }
 
 impl Push<'_> {
@@ -360,6 +381,10 @@ impl Push<'_> {
 
     async fn finish(&mut self, error: EventsError) -> Result<CustomResult, EventsError> {
         self.problem(TERMINATED, error).await?;
+        self.complete()
+    }
+
+    fn complete(&self) -> Result<CustomResult, EventsError> {
         encode(SubscriptionsListenResult::complete(self.context.id.clone()))
     }
 

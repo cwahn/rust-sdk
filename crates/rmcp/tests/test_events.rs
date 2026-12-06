@@ -13,20 +13,28 @@ use std::{
 use futures::StreamExt;
 use jiff::Timestamp;
 use rmcp::{
-    ClientLifecycleMode, ClientServiceExt, ErrorData, RoleClient, ServerHandler, ServiceError,
-    ServiceExt,
+    ClientLifecycleMode, ClientServiceExt, ErrorData, RoleClient, RoleServer, ServerHandler,
+    ServiceError, ServiceExt,
     events::{
+        StreamCutoff,
         client::{EventUpdate, EventsClient, SubscriptionOptions},
         server::{CheckQuery, CheckedBatch, Descriptor, EventsServer, Replacement},
         wire::{DeliveryMode, EventDescriptor, EventOccurrence, EventsError, PollParams},
     },
     model::{
-        ClientConfig, ClientRequest, CustomRequest, CustomResult, ErrorCode, GetMeta, JsonObject,
-        ProtocolVersion, ServerConfig, ServerNotification, ServerResult, SubscriptionFilter,
+        ClientConfig, ClientJsonRpcMessage, ClientRequest, CustomRequest, CustomResult, ErrorCode,
+        GetExtensions, GetMeta, JsonObject, ProtocolVersion, ServerConfig, ServerJsonRpcMessage,
+        ServerNotification, ServerResult, SubscriptionFilter,
     },
-    service::{PeerRequestOptions, RunningService, SubscriptionContext, SubscriptionSendError},
+    service::{
+        PeerRequestOptions, RunningService, SubscriptionContext, SubscriptionSendError,
+        serve_directly,
+    },
+    transport::{OneshotTransport, Transport},
 };
 use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 const EXTENSION: &str = "io.modelcontextprotocol/events";
 type EventContext = rmcp::service::RequestContext<rmcp::RoleServer>;
@@ -341,6 +349,111 @@ events_test!(push_stdio_isolates_streams_and_fences_final_after_cancel, {
         wire.receive().await,
         json!({
             "jsonrpc":"2.0","id":2,"result":{"resultType":"complete","_meta":{SUBSCRIPTION_ID:2}}
+        })
+    );
+});
+
+// Hold the second event's send open while permitting the final response to
+// pass, so the test distinguishes a blocked push loop from a blocked wire.
+struct SlowEventTransport {
+    inner: OneshotTransport<RoleServer>,
+    blocked: Arc<Notify>,
+}
+
+impl Transport<RoleServer> for SlowEventTransport {
+    type Error = <OneshotTransport<RoleServer> as Transport<RoleServer>>::Error;
+
+    fn send(
+        &mut self,
+        message: ServerJsonRpcMessage,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let block = matches!(&message,
+            ServerJsonRpcMessage::Notification(frame)
+                if matches!(&frame.notification, ServerNotification::CustomNotification(event)
+                    if event.method == "notifications/events/event"
+                        && event.params.as_ref().is_some_and(|p| p["eventId"] == "blocked")));
+        let send = (!block).then(|| self.inner.send(message));
+        let blocked = self.blocked.clone();
+        async move {
+            match send {
+                Some(send) => send.await,
+                None => {
+                    blocked.notify_one();
+                    pending().await
+                }
+            }
+        }
+    }
+
+    async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
+        self.inner.receive().await
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.inner.close().await
+    }
+}
+
+events_test!(push_cutoff_interrupts_blocked_delivery_mid_batch, {
+    let runtime = EventsServer::new();
+    runtime
+        .register_check(push_descriptor("source"), |_, _, _| {
+            let mut batch = CheckedBatch::new("end");
+            batch.events = ["first", "blocked", "unsent"]
+                .map(|id| {
+                    EventOccurrence::new(
+                        id,
+                        "source",
+                        Timestamp::now().to_string(),
+                        JsonObject::new(),
+                    )
+                })
+                .into();
+            ready(Ok(batch))
+        })
+        .unwrap();
+    let cutoff = CancellationToken::new();
+    let mut request: ClientJsonRpcMessage = serde_json::from_value(json!({
+        "jsonrpc":"2.0","id":1,"method":"events/stream","params":{
+            "name":"source","cursor":"start","_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientInfo":{"name":"wire","version":"1"},
+                "io.modelcontextprotocol/clientCapabilities":{}
+            }
+        }
+    }))
+    .unwrap();
+    let ClientJsonRpcMessage::Request(frame) = &mut request else {
+        unreachable!();
+    };
+    frame
+        .request
+        .extensions_mut()
+        .insert(StreamCutoff::new(cutoff.clone()));
+    let (inner, mut messages) = OneshotTransport::<RoleServer>::new(request);
+    let blocked = Arc::new(Notify::new());
+    let _service = serve_directly(
+        App {
+            events: Some(runtime),
+            ..Default::default()
+        },
+        SlowEventTransport {
+            inner,
+            blocked: blocked.clone(),
+        },
+        None,
+    );
+    let mut receive = async || serde_json::to_value(messages.recv().await.unwrap()).unwrap();
+    assert_eq!(receive().await["method"], "notifications/events/active");
+    let first = receive().await;
+    assert_eq!(first["method"], "notifications/events/event");
+    assert_eq!(first["params"]["eventId"], "first");
+    blocked.notified().await;
+    cutoff.cancel();
+    assert_eq!(
+        receive().await,
+        json!({
+            "jsonrpc":"2.0","id":1,"result":{"resultType":"complete","_meta":{SUBSCRIPTION_ID:1}}
         })
     );
 });

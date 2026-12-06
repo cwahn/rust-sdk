@@ -23,6 +23,7 @@ use futures::StreamExt;
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, ServerHandler,
     events::{
+        StreamCutoff,
         client::{EventUpdate, EventsClient, SubscriptionOptions},
         server::{CheckedBatch, Descriptor, EventsServer, Replacement},
         wire::{DeliveryMode, EventDescriptor, EventsError, PollParams},
@@ -42,6 +43,7 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use tower_service::Service;
 
 type EventContext = rmcp::service::RequestContext<rmcp::RoleServer>;
 
@@ -193,6 +195,70 @@ async fn push_server(
             .with_cancellation_token(ct.child_token()),
     );
     serve_router(axum::Router::new().nest_service("/mcp", service), ct).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_push_http_cutoff_completes_without_terminated() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for with_cutoff in [true, false] {
+            let runtime = EventsServer::new();
+            let _emit = runtime.register_emit(push_source("source")).unwrap();
+            let app = App(Some(runtime.clone()), false);
+            let mut service = StreamableHttpService::new(
+                move || Ok(app.clone()),
+                Arc::new(LocalSessionManager::default()),
+                StreamableHttpServerConfig::default().with_sse_keep_alive(None),
+            );
+            let mut request = http::Request::post("/mcp")
+                .header("host", "localhost")
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "events/stream")
+                .header("mcp-name", "source")
+                .body(axum::body::Body::from(json!({
+                    "jsonrpc":"2.0","id":"fixture","method":"events/stream","params":{
+                        "name":"source","_meta":{
+                            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                            "io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},
+                            "io.modelcontextprotocol/clientCapabilities":{}
+                        }
+                    }
+                }).to_string()))
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            if with_cutoff {
+                request.extensions_mut().insert(
+                    StreamCutoff::new(CancellationToken::new()).with_deadline(deadline),
+                );
+            }
+            let response = service.call(request).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["content-type"], "text/event-stream");
+            let mut frames = sse_stream::SseStream::new(response.into_body());
+            let mut receive = async || {
+                let data = frames.next().await.unwrap().unwrap().data.unwrap();
+                serde_json::from_str::<Value>(&data).unwrap()
+            };
+            assert_eq!(receive().await["method"], "notifications/events/active");
+            if !with_cutoff {
+                runtime.remove("source").unwrap();
+                assert_eq!(receive().await["method"], "notifications/events/terminated");
+            }
+            assert_eq!(
+                receive().await,
+                json!({"jsonrpc":"2.0","id":"fixture","result":{
+                    "resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":"fixture"}
+                }})
+            );
+            if with_cutoff {
+                assert!(tokio::time::Instant::now() >= deadline);
+            }
+            assert!(frames.next().await.is_none());
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
